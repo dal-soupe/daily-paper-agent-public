@@ -2,7 +2,7 @@
 
 `Daily Paper Agent Public` is a lightweight, public-friendly version of the paper digest workflow.
 
-It searches recent arXiv papers for the topics you care about, writes a short Chinese summary for each new paper, and commits the results back to the repository automatically with GitHub Actions.
+It searches recent arXiv papers for the topics you care about, writes a short Chinese summary for each new paper, and can commit the results back to the repository with GitHub Actions.
 
 ## Why This Public Version Exists
 
@@ -142,9 +142,20 @@ It uses:
 - `ubuntu-latest`
 - a standard Python setup
 - `workflow_dispatch` for manual runs
-- `schedule` for automatic daily runs
 
 No self-hosted runner is required.
+
+By default, the public template does **not** auto-run every day. It only supports manual runs, so the template repo itself stays quiet.
+
+If you want your own derived repo to run automatically, add a `schedule` block back into `.github/workflows/daily_digest.yml`, for example:
+
+```yaml
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "5 9 * * *"
+      timezone: "Asia/Shanghai"
+```
 
 ## Publish Your Own Public Repo
 

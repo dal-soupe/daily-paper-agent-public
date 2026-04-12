@@ -2,9 +2,6 @@ name: Daily Paper Digest
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "5 9 * * *"
-      timezone: "Asia/Shanghai"
 
 permissions:
   contents: write
@@ -41,4 +38,3 @@ jobs:
           git diff --cached --quiet && exit 0
           git commit -m "chore: update daily paper digest"
           git push
-
