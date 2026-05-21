@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -13,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import requests
 from zoneinfo import ZoneInfo
@@ -25,17 +26,24 @@ USER_AGENT = "daily-paper-agent/1.0"
 LATEST_LLM_README_START = "<!-- LATEST_LLM_REPORT_START -->"
 LATEST_LLM_README_END = "<!-- LATEST_LLM_REPORT_END -->"
 DEFAULT_SUMMARY_SECTIONS = [
-    "背景",
-    "问题",
-    "动机",
-    "挑战",
-    "核心方法",
-    "创新点",
-    "优缺点对比",
+    "Background",
+    "Problem",
+    "Motivation",
+    "Challenges",
+    "Core Method",
+    "Innovation",
+    "Strengths vs. Weaknesses",
 ]
+MISSING_INFO_TEXT = "Not clearly stated in the available text"
+UNVERIFIED_TEXT = "Needs verification"
+PAPER_SOURCE_TOPIC = "Single Paper"
+ARXIV_TIMEOUT_SECONDS = 60
+ARXIV_MAX_ATTEMPTS = 6
+ARXIV_MIN_TOPIC_INTERVAL_SECONDS = 12.0
+ARXIV_REQUEST_JITTER_SECONDS = 1.5
 PROVIDER_CONFIGS = {
     "openai": {
-        "base_url": "https://api.openai.com/v1",
+        "base_url": "http://100.97.129.55:8080",
         "api_key_env": "OPENAI_API_KEY",
         "base_url_env": "OPENAI_API_BASE_URL",
     },
@@ -71,6 +79,28 @@ class Paper:
     summary: str = ""
 
 
+def join_labels(labels: list[str]) -> str:
+    return ", ".join(labels)
+
+
+def load_env_file(path: Path) -> None:
+    if not path.exists() or not path.is_file():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key:
+            os.environ.setdefault(key, value)
+
+
+_ARXIV_SESSION: requests.Session | None = None
+_LAST_ARXIV_REQUEST_AT = 0.0
+
+
 def build_structured_summary_prompt(
     paper: Paper,
     *,
@@ -89,10 +119,10 @@ def build_structured_summary_prompt(
         "6. 不要输出任何额外前言、结语或编号。\n\n"
         "固定部分如下：\n"
         f"{section_labels}\n\n"
-        f"标题：{paper.title}\n"
-        f"作者：{', '.join(paper.authors[:8])}\n"
-        f"发布时间：{paper.published_at.date().isoformat()}\n"
-        f"原始摘要：{paper.abstract}"
+        f"Title: {paper.title}\n"
+        f"Authors: {', '.join(paper.authors[:8])}\n"
+        f"Published: {paper.published_at.date().isoformat()}\n"
+        f"Source text: {paper.abstract}"
     )
 
 
@@ -119,9 +149,14 @@ class OpenAICompatibleSummarizer:
             )
 
         default_base_url = provider_config["base_url"].rstrip("/")
+        fallback_base_url_env = ""
+        if provider == "openai":
+            fallback_base_url_env = (os.environ.get("OPENAI_BASE_URL") or "").strip()
+
         self.base_url = (
             (llm_config.get("base_url") or "").strip()
             or (os.environ.get(base_url_env) or "").strip()
+            or fallback_base_url_env
             or default_base_url
         )
         self.api_key = api_key
@@ -170,7 +205,7 @@ class OpenAICompatibleSummarizer:
                 endpoint, payload = self._build_request(prompt, api_name)
                 response = self.session.post(endpoint, json=payload, timeout=self.request_timeout)
                 if response.ok:
-                    data = response.json()
+                    data = self._decode_json_response(response, endpoint=endpoint)
                     content = self._extract_text(data)
                     return normalize_summary(content, self.summary_sections)
 
@@ -186,21 +221,41 @@ class OpenAICompatibleSummarizer:
 
         raise RuntimeError("Unreachable summarizer state.")
 
+    def _decode_json_response(self, response: requests.Response, *, endpoint: str) -> dict[str, Any]:
+        try:
+            data = response.json()
+        except ValueError as exc:
+            content_type = response.headers.get("Content-Type", "")
+            preview = response.text[:400].strip()
+            if not preview:
+                preview = "<empty response body>"
+            raise RuntimeError(
+                "LLM endpoint returned a successful HTTP response that was not JSON. "
+                f"endpoint={endpoint} status={response.status_code} content_type={content_type!r} "
+                f"body_preview={preview!r}"
+            ) from exc
+        if not isinstance(data, dict):
+            raise RuntimeError(
+                "LLM endpoint returned JSON, but the top-level payload was not an object. "
+                f"endpoint={endpoint} payload_head={json.dumps(data, ensure_ascii=False)[:400]}"
+            )
+        return data
+
     def plan_topics_from_brief(self, research_brief: str, topic_count: int) -> list[dict[str, str]]:
         prompt = (
-            "你需要根据用户的研究兴趣，为 arXiv API 生成检索主题。\n"
-            "请输出严格 JSON，对象格式为 {\"topics\": [...]}，不要输出任何额外解释。\n"
-            f"请生成 {topic_count} 个主题，每个主题都必须包含两个字段：`name` 和 `query`。\n"
-            "要求：\n"
-            "1. `name` 用英文短语，适合做日报小标题。\n"
-            "2. `query` 必须是 arXiv API 可用的 `search_query` 语法，只使用 `all:`、`cat:`、括号、`AND`、`OR` 与英文双引号。\n"
-            "3. 查询要尽量聚焦“系统优化、效率、吞吐、延迟、推理或训练流水线优化”，避免过宽泛。\n"
-            "4. 搜索范围不能只限于强化学习后训练，必须能够覆盖以下五类方向：RLHF/RLVR/DPO/GRPO/PPO 后训练系统优化；rollout 长尾与资源分配优化；speculative decoding 与推理加速；联邦学习训练流程优化；GPU-FHE 加速优化。\n"
-            "5. 如果用户兴趣同时包含多个方向，不要把它们错误压缩成单一 RL 后训练主题。\n"
-            "4. 优先使用这些分类：cs.CL, cs.LG, cs.AI, cs.DC, 必要时可补充 cs.IR。\n"
-            "6. 不要生成彼此几乎完全重复的主题。\n"
-            "7. 不要输出 markdown 代码块。\n\n"
-            f"用户研究兴趣：{research_brief}"
+            "Generate arXiv API search topics from the user's research interests.\n"
+            "Return strict JSON with the shape {\"topics\": [...]} and no extra text.\n"
+            f"Generate {topic_count} topics. Each topic must contain `name` and `query`.\n"
+            "Requirements:\n"
+            "1. `name` must be a short English phrase suitable for a digest heading.\n"
+            "2. `query` must use valid arXiv `search_query` syntax with only `all:`, `cat:`, parentheses, `AND`, `OR`, and double quotes.\n"
+            "3. Keep the queries focused on systems optimization, efficiency, throughput, latency, inference, or training pipeline optimization. Avoid overly broad queries.\n"
+            "4. The search space should be able to include these four areas: rollout long-tail and resource allocation optimization; speculative decoding and inference acceleration; federated learning training pipeline optimization; GPU-FHE acceleration optimization.\n"
+            "5. If the user's interests span multiple areas, do not collapse them into a single topic.\n"
+            "6. Prefer these categories: cs.CL, cs.LG, cs.AI, cs.DC, and optionally cs.IR when useful.\n"
+            "7. Avoid generating near-duplicate topics.\n"
+            "8. Do not output markdown code fences.\n\n"
+            f"User research interests: {research_brief}"
         )
         text = self._call_llm(prompt)
         payload = extract_json_payload(text)
@@ -230,17 +285,14 @@ class OpenAICompatibleSummarizer:
         include_web_search_sources: bool,
         existing_titles: list[str],
     ) -> str:
-        section_labels = "、".join(summary_sections)
-        prompt = (
-            build_literature_report_prompt(
-                theme=theme,
-                history_days=history_days,
-                paper_count=paper_count,
-                output_filename=output_filename,
-                summary_sections=summary_sections,
-                require_web_search=False,
-                existing_titles=existing_titles,
-            )
+        prompt = build_literature_report_prompt(
+            theme=theme,
+            history_days=history_days,
+            paper_count=paper_count,
+            output_filename=output_filename,
+            summary_sections=summary_sections,
+            require_web_search=False,
+            existing_titles=existing_titles,
         )
         request_options: dict[str, Any] = {}
         if use_web_search_tool:
@@ -271,7 +323,9 @@ class OpenAICompatibleSummarizer:
         api_name: str,
         request_options: dict[str, Any] | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        system_prompt = "你是一名科研情报助手，擅长把论文摘要压缩成高密度、可信、简洁的中文摘要。"
+        system_prompt = (
+            "You are a research intelligence assistant. Compress paper abstracts into dense, reliable, concise English summaries."
+        )
         request_options = request_options or {}
         if api_name == "responses":
             payload: dict[str, Any] = {
@@ -391,7 +445,7 @@ class OpenAICompatibleSummarizer:
                 endpoint, payload = self._build_request(prompt, api_name, request_options=request_options)
                 response = self.session.post(endpoint, json=payload, timeout=self.request_timeout)
                 if response.ok:
-                    data = response.json()
+                    data = self._decode_json_response(response, endpoint=endpoint)
                     return self._extract_text(data), data
 
                 last_error_message = response.text[:400]
@@ -406,7 +460,7 @@ class OpenAICompatibleSummarizer:
         raise RuntimeError("Unreachable LLM call state.")
 
 
-def normalize_summary(text: str, target_chars: list[str]) -> str:
+def normalize_summary(text: str, target_sections: list[str]) -> str:
     normalized_lines = []
     seen_sections = set()
     for raw_line in text.splitlines():
@@ -416,7 +470,7 @@ def normalize_summary(text: str, target_chars: list[str]) -> str:
         if line.startswith(("-", "*")):
             line = line[1:].strip()
         matched_section = None
-        for section in target_chars:
+        for section in target_sections:
             if line.startswith(f"{section}:") or line.startswith(f"{section}："):
                 matched_section = section
                 break
@@ -425,12 +479,12 @@ def normalize_summary(text: str, target_chars: list[str]) -> str:
                 normalized_lines[-1] = normalized_lines[-1] + " " + line
             continue
         content = line.split("：", 1)[1] if "：" in line else line.split(":", 1)[1]
-        normalized_lines.append(f"- {matched_section}：{content.strip()}")
+        normalized_lines.append(f"- {matched_section}: {content.strip()}")
         seen_sections.add(matched_section)
 
-    for section in target_chars:
+    for section in target_sections:
         if section not in seen_sections:
-            normalized_lines.append(f"- {section}：摘要未充分说明。")
+            normalized_lines.append(f"- {section}: {MISSING_INFO_TEXT}")
 
     return "\n".join(normalized_lines)
 
@@ -473,20 +527,20 @@ def normalize_literature_candidates_payload(payload: dict[str, Any]) -> dict[str
         else:
             authors = []
         if not authors:
-            authors = ["待核验"]
+            authors = [UNVERIFIED_TEXT]
 
         normalized_candidates.append(
             {
-                "title": str(item.get("title", "待核验")).strip() or "待核验",
-                "year": str(item.get("year", "待核验")).strip() or "待核验",
-                "venue": str(item.get("venue", "待核验")).strip() or "待核验",
+                "title": str(item.get("title", UNVERIFIED_TEXT)).strip() or UNVERIFIED_TEXT,
+                "year": str(item.get("year", UNVERIFIED_TEXT)).strip() or UNVERIFIED_TEXT,
+                "venue": str(item.get("venue", UNVERIFIED_TEXT)).strip() or UNVERIFIED_TEXT,
                 "authors": authors,
-                "identifier": str(item.get("identifier", "待核验")).strip() or "待核验",
-                "link": str(item.get("link", "待核验")).strip() or "待核验",
-                "summary": str(item.get("summary", "待核验")).strip() or "待核验",
-                "relevance": str(item.get("relevance", "待核验")).strip() or "待核验",
-                "tag": str(item.get("tag", "待核验")).strip() or "待核验",
-                "priority": str(item.get("priority", "待定")).strip() or "待定",
+                "identifier": str(item.get("identifier", UNVERIFIED_TEXT)).strip() or UNVERIFIED_TEXT,
+                "link": str(item.get("link", UNVERIFIED_TEXT)).strip() or UNVERIFIED_TEXT,
+                "summary": str(item.get("summary", UNVERIFIED_TEXT)).strip() or UNVERIFIED_TEXT,
+                "relevance": str(item.get("relevance", UNVERIFIED_TEXT)).strip() or UNVERIFIED_TEXT,
+                "tag": str(item.get("tag", UNVERIFIED_TEXT)).strip() or UNVERIFIED_TEXT,
+                "priority": str(item.get("priority", "Optional")).strip() or "Optional",
             }
         )
 
@@ -573,37 +627,37 @@ def build_literature_report_prompt(
     existing_titles: list[str] | None = None,
     focus_prompt: str = "",
 ) -> str:
-    section_labels = "、".join(summary_sections)
+    section_labels = join_labels(summary_sections)
     search_clause = (
-        "必须使用网页搜索获取最新信息。\n"
+        "You must use web search to get up-to-date information.\n"
         if require_web_search
-        else "若支持网页搜索，请优先使用网页搜索获取最新信息。\n"
+        else "If web search is available, prefer using it to get up-to-date information.\n"
     )
     scope_clause = (
-        "搜索范围必须同时覆盖以下 5 个方向，不要错误地只聚焦强化学习后训练："
-        "1）RLHF、RLVR、DPO、GRPO、PPO 等后训练或对齐流程中的系统优化；"
-        "2）rollout budget allocation、resource allocation、长尾 rollout 优化、test-time scaling；"
-        "3）speculative decoding、self-speculative decoding、draft-target decoding、推理加速；"
-        "4）联邦学习（Federated Learning）训练流程优化、计算通信重叠；"
-        "5）GPU 上全同态加密（FHE）的加速优化，包括 kernel fusion、memory access optimization 等。\n"
+        "The search must cover all of these five directions instead of collapsing into RL post-training alone: "
+        "1) systems optimization in RLHF, RLVR, DPO, GRPO, PPO, or related post-training/alignment workflows; "
+        "2) rollout budget allocation, resource allocation, long-tail rollout optimization, and test-time scaling; "
+        "3) speculative decoding, self-speculative decoding, draft-target decoding, and inference acceleration; "
+        "4) federated learning training pipeline optimization and compute-communication overlap; "
+        "5) GPU fully homomorphic encryption (FHE) acceleration, including kernel fusion and memory access optimization.\n"
     )
     if focus_prompt:
         scope_clause = f"{focus_prompt}\n"
     return (
-        f"请围绕“{theme}”主题，检索近 {history_days} 天内的 {paper_count} 篇最相关论文，"
-        "优先覆盖 CCF-A 类顶会、顶刊、高质量论文与有代表性的综述/技术报告。"
-        "不必刻意优先某位作者，而应优先保证主题相关性、时效性与系统优化价值。\n"
+        f"For the theme \"{theme}\", find the {paper_count} most relevant papers from the last {history_days} days. "
+        "Prioritize top conferences, top journals, strong technical reports, and representative surveys. "
+        "Do not optimize for a specific author; optimize for relevance, recency, and systems value.\n"
         f"{scope_clause}"
-        f"请将结果写成适合保存为 `{output_filename}` 的 Markdown 正文，不要输出代码块。\n"
-        "输出要求：\n"
-        "1. 按子方向分组，每个子方向用二级标题。\n"
-        "2. 每篇论文至少包含：标题、年份、会议/期刊、作者、DOI 或 arXiv 编号、原文链接、1-2 句摘要、与主题的相关性说明。\n"
-        "3. 每篇论文都要添加标签，如 baseline / survey / method / benchmark。\n"
-        "4. 每篇论文最后要额外标注：必读 / 可选 / 待定。\n"
-        f"5. 每篇论文必须使用以下部分逐项概括：{section_labels}。\n"
-        "6. 如果会议/期刊、DOI、链接等信息无法确认，请写“待核验”，不要编造。\n"
+        f"Write the result as Markdown body content suitable for saving as `{output_filename}`. Do not use code fences.\n"
+        "Output requirements:\n"
+        "1. Group papers by subtopic using level-2 headings.\n"
+        "2. For each paper, include at least: title, year, venue/journal, authors, DOI or arXiv identifier, source link, a 1-2 sentence summary, and a note on relevance to the theme.\n"
+        "3. Add a tag for each paper, such as baseline / survey / method / benchmark.\n"
+        "4. Add a recommendation label at the end of each paper: must-read / optional / TBD.\n"
+        f"5. Every paper must include these structured sections: {section_labels}.\n"
+        f"6. If venue, DOI, or link cannot be verified, write \"{UNVERIFIED_TEXT}\" instead of inventing it.\n"
         f"7. {search_clause}"
-        "8. 整篇输出要像一份高质量的研究助理日报，适合直接阅读。\n"
+        "8. The full output should read like a high-quality research assistant digest.\n"
     )
 
 
@@ -619,22 +673,22 @@ def build_literature_candidates_prompt(
     if existing_titles:
         title_lines = "\n".join(f"- {title}" for title in existing_titles[:30])
         dedupe_clause = (
-            "以下论文标题近期已经总结过，请尽量不要再次选择：\n"
+            "The following paper titles were already summarized recently. Avoid selecting them again when possible:\n"
             f"{title_lines}\n"
         )
     return (
-        f"请使用网页搜索，围绕“{theme}”主题，在近 {history_days} 天内找到最多 {paper_count} 篇最相关论文。\n"
+        f"Use web search to find up to {paper_count} of the most relevant papers from the last {history_days} days for the theme \"{theme}\".\n"
         f"{focus_prompt}\n"
-        "这一步只做轻量候选检索，不要写成长综述。\n"
-        "输出必须是严格 JSON，不要输出代码块，格式如下：\n"
-        "{\"candidates\": [{\"title\": \"...\", \"year\": \"...\", \"venue\": \"...\", \"authors\": [\"...\"], \"identifier\": \"...\", \"link\": \"...\", \"summary\": \"...\", \"relevance\": \"...\", \"tag\": \"...\", \"priority\": \"必读/可选/待定\"}]}\n"
-        "要求：\n"
-        "1. 只返回候选论文列表，不要附加额外解释。\n"
-        "2. 每篇论文都必须显式包含 authors 字段，尽量给出完整作者列表；如果只能确认部分作者，至少给出前 3 位；如果完全无法确认，写 [\"待核验\"]，不要省略该字段。\n"
-        "3. 每篇论文只写一句摘要和一句相关性说明。\n"
-        "4. 如果 DOI/会议/编号无法确认，写“待核验”。\n"
-        "5. 候选数量不超过要求上限。\n"
-        "6. 不要执行任何本地文件检索命令。\n"
+        "This step is only for lightweight candidate retrieval. Do not write a long-form survey.\n"
+        "Return strict JSON only, with no code fences, using this shape:\n"
+        '{"candidates": [{"title": "...", "year": "...", "venue": "...", "authors": ["..."], "identifier": "...", "link": "...", "summary": "...", "relevance": "...", "tag": "...", "priority": "must-read/optional/TBD"}]}'
+        "\nRequirements:\n"
+        "1. Return only the candidate list and no extra explanation.\n"
+        f"2. Every paper must include an explicit `authors` field. Prefer the full author list; if only partial authors are available, provide at least the first three; if authors cannot be verified, use [\"{UNVERIFIED_TEXT}\"].\n"
+        "3. Write exactly one sentence for the summary and one sentence for relevance.\n"
+        f"4. If DOI, venue, or identifier cannot be verified, write \"{UNVERIFIED_TEXT}\".\n"
+        "5. Do not exceed the requested candidate limit.\n"
+        "6. Do not run any local file search commands.\n"
         f"{dedupe_clause}"
     )
 
@@ -647,19 +701,19 @@ def build_literature_report_from_candidates_prompt(
     summary_sections: list[str],
 ) -> str:
     candidates_json = json.dumps(candidates_payload, ensure_ascii=False, indent=2)
-    section_labels = "、".join(summary_sections)
+    section_labels = join_labels(summary_sections)
     return (
-        f"请基于下面已经检索好的候选论文列表，为主题“{theme}”生成一份 Markdown 研究助理日报，保存文件名目标为 `{output_filename}`。\n"
-        "这一步不要再次联网搜索，也不要查本地文件，只根据给定候选列表组织输出。\n"
-        "输出要求：\n"
-        "1. 按子方向分组，每个子方向用二级标题。\n"
-        "2. 每篇论文保留这些字段：标题、年份、会议/期刊、作者、DOI 或 arXiv 编号、原文链接、1-2 句摘要、与主题的相关性说明。\n"
-        "3. 候选列表里的 authors 若是数组，请在正文中自然连接成作者列表；只有当候选里明确是 [\"待核验\"] 时，才输出“待核验”。\n"
-        "4. 每篇论文都要标注标签（baseline / survey / method / benchmark）和推荐级别（必读 / 可选 / 待定）。\n"
-        f"5. 每篇论文必须补充以下结构化总结部分：{section_labels}。\n"
-        "6. 每个结构化部分尽量简洁，但要有实质信息，不要只写空泛套话。\n"
-        "7. 不要输出代码块。\n\n"
-        f"候选列表：\n{candidates_json}\n"
+        f"Using the pre-fetched candidate papers below, write a Markdown research digest for the theme \"{theme}\". The target filename is `{output_filename}`.\n"
+        "Do not run web searches again and do not inspect local files. Use only the provided candidate list.\n"
+        "Output requirements:\n"
+        "1. Group papers by subtopic using level-2 headings.\n"
+        "2. For each paper, preserve these fields: title, year, venue/journal, authors, DOI or arXiv identifier, source link, a 1-2 sentence summary, and a note on relevance to the theme.\n"
+        f"3. If `authors` is [\"{UNVERIFIED_TEXT}\"], print `{UNVERIFIED_TEXT}` in the body; otherwise join the author list naturally.\n"
+        "4. Add both a tag (baseline / survey / method / benchmark) and a recommendation level (must-read / optional / TBD) for each paper.\n"
+        f"5. Every paper must include these structured summary sections: {section_labels}.\n"
+        "6. Keep each structured section concise but substantive. Avoid empty generic wording.\n"
+        "7. Do not output code fences.\n\n"
+        f"Candidate list:\n{candidates_json}\n"
     )
 
 
@@ -690,8 +744,8 @@ def collect_existing_llm_titles_for_recent_days(
         for line in text.splitlines():
             stripped = line.strip()
             title = None
-            if stripped.startswith("- 标题："):
-                title = stripped.split("：", 1)[1].strip()
+            if stripped.startswith("- Title:"):
+                title = stripped.split(":", 1)[1].strip()
             if title:
                 title = normalize_title_for_dedupe(title)
                 if title and title not in seen:
@@ -705,20 +759,18 @@ def normalize_title_for_dedupe(title: str) -> str | None:
     if not cleaned:
         return None
     blacklist_prefixes = (
-        "当前最值得",
-        "当前主题下",
-        "后续联网核验建议",
-        "核验风险说明",
-        "对“",
-        "对\"",
-        "建议后续重点补检索",
-        "可能遗漏但值得补看",
-        "简短结论",
-        "研究判断与跟进建议",
+        "Most worth reading right now",
+        "Within the current theme",
+        "Suggested follow-up verification",
+        "Verification risks",
+        'For "',
+        "Recommended follow-up search",
+        "Potentially missing but worth checking",
+        "Short conclusion",
+        "Research judgment and next steps",
     )
     if cleaned.startswith(blacklist_prefixes):
         return None
-    # 只保留更像论文标题的条目：长度适中，且不以明显说明性短语开头。
     if len(cleaned) < 8:
         return None
     return cleaned
@@ -799,7 +851,7 @@ def generate_codex_cli_paper_summary(
             summary_sections=summary_sections,
             target_chars=target_chars,
         )
-        + "\n\n请不要使用网页搜索，也不要补充摘要之外的外部信息。"
+        + "\n\nDo not use web search and do not add any information beyond the provided source text."
     )
     content = run_codex_exec(
         codex_bin=codex_bin,
@@ -857,14 +909,14 @@ def prepend_web_search_diagnostics(report: str, response_data: dict[str, Any]) -
     sources = extract_web_search_sources(response_data)
     header_lines = []
     if sources:
-        header_lines.append("已检测到 web_search 工具调用。")
+        header_lines.append("Detected a web_search tool call.")
         header_lines.append("")
-        header_lines.append("检索来源：")
+        header_lines.append("Sources:")
         for source in sources[:20]:
             header_lines.append(f"- {source}")
         header_lines.append("")
     else:
-        header_lines.append("本次未检测到 web_search 工具调用。")
+        header_lines.append("No web_search tool call was detected in this run.")
         header_lines.append("")
     return "\n".join(header_lines) + report
 
@@ -892,6 +944,44 @@ def save_json(path: Path, data: dict[str, Any]) -> None:
         handle.write("\n")
 
 
+def get_arxiv_session() -> requests.Session:
+    global _ARXIV_SESSION
+    if _ARXIV_SESSION is None:
+        session = requests.Session()
+        session.headers.update({"User-Agent": USER_AGENT})
+        _ARXIV_SESSION = session
+    return _ARXIV_SESSION
+
+
+def _compute_arxiv_wait_seconds(attempt: int, *, retry_after: str = "", rate_limited: bool) -> float:
+    if retry_after.strip().isdigit():
+        return float(retry_after.strip())
+    base = 15.0 if rate_limited else 5.0
+    max_wait = 180.0 if rate_limited else 45.0
+    wait = min(max_wait, base * (2 ** attempt))
+    return wait + random.uniform(0.0, ARXIV_REQUEST_JITTER_SECONDS)
+
+
+def _respect_arxiv_spacing() -> None:
+    global _LAST_ARXIV_REQUEST_AT
+    now = time.monotonic()
+    elapsed = now - _LAST_ARXIV_REQUEST_AT
+    if elapsed < ARXIV_MIN_TOPIC_INTERVAL_SECONDS:
+        time.sleep(ARXIV_MIN_TOPIC_INTERVAL_SECONDS - elapsed)
+    _LAST_ARXIV_REQUEST_AT = time.monotonic()
+
+
+def _arxiv_get(*, params: dict[str, Any]) -> requests.Response:
+    _respect_arxiv_spacing()
+    session = get_arxiv_session()
+    response = session.get(
+        ARXIV_API,
+        params=params,
+        timeout=ARXIV_TIMEOUT_SECONDS,
+    )
+    return response
+
+
 def fetch_arxiv(query: str, max_results: int) -> list[Paper]:
     params = {
         "search_query": query,
@@ -900,22 +990,20 @@ def fetch_arxiv(query: str, max_results: int) -> list[Paper]:
         "sortBy": "submittedDate",
         "sortOrder": "descending",
     }
-    url = f"{ARXIV_API}?{urlencode(params)}"
     last_error: Exception | None = None
-    max_attempts = 3
-    for attempt in range(max_attempts):
+    for attempt in range(ARXIV_MAX_ATTEMPTS):
         try:
-            response = requests.get(
-                url,
-                headers={"User-Agent": USER_AGENT},
-                timeout=60,
-            )
+            response = _arxiv_get(params=params)
             if response.status_code == 429:
                 retry_after = response.headers.get("Retry-After", "").strip()
-                if attempt == max_attempts - 1:
+                if attempt == ARXIV_MAX_ATTEMPTS - 1:
                     break
-                wait_seconds = int(retry_after) if retry_after.isdigit() else 3 * (attempt + 1)
-                print(f"arXiv rate limit hit, retrying in {wait_seconds}s...")
+                wait_seconds = _compute_arxiv_wait_seconds(
+                    attempt,
+                    retry_after=retry_after,
+                    rate_limited=True,
+                )
+                print(f"arXiv rate limit hit, retrying in {wait_seconds:.1f}s...")
                 time.sleep(wait_seconds)
                 continue
 
@@ -929,10 +1017,14 @@ def fetch_arxiv(query: str, max_results: int) -> list[Paper]:
             return papers
         except (requests.RequestException, ET.ParseError) as exc:
             last_error = exc
-            if attempt == max_attempts - 1:
+            if attempt == ARXIV_MAX_ATTEMPTS - 1:
                 break
-            wait_seconds = 3 * (attempt + 1)
-            print(f"arXiv request failed, retrying in {wait_seconds}s... ({exc})")
+            wait_seconds = _compute_arxiv_wait_seconds(
+                attempt,
+                retry_after="",
+                rate_limited=False,
+            )
+            print(f"arXiv request failed, retrying in {wait_seconds:.1f}s... ({exc})")
             time.sleep(wait_seconds)
 
     raise RuntimeError(f"Failed to fetch arXiv results for query: {query}") from last_error
@@ -976,6 +1068,191 @@ def compact(value: str) -> str:
     return " ".join(value.split())
 
 
+def infer_title_from_text(text: str, fallback: str) -> str:
+    for line in text.splitlines():
+        candidate = compact(line)
+        if not candidate:
+            continue
+        word_count = len(candidate.split())
+        if 2 <= word_count <= 40 and len(candidate) <= 240:
+            return candidate[:240]
+    return compact(fallback) or "Untitled Paper"
+
+
+def extract_text_from_pdf(path: Path) -> str:
+    result = subprocess.run(
+        ["pdftotext", str(path), "-"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"pdftotext failed for {path}: {result.stderr[:500]}")
+    text = result.stdout
+    if not compact(text):
+        raise RuntimeError(f"No extractable text found in PDF: {path}")
+    return text
+
+
+def extract_text_from_local_file(path: Path) -> str:
+    if path.suffix.lower() == ".pdf":
+        return extract_text_from_pdf(path)
+    return path.read_text(encoding="utf-8", errors="ignore")
+
+
+def extract_arxiv_id_from_url(url: str) -> str | None:
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    if "arxiv.org" not in host:
+        return None
+    match = re.search(r"/(?:abs|pdf)/([^/?#]+)", parsed.path)
+    if not match:
+        return None
+    return match.group(1).removesuffix(".pdf")
+
+
+def fetch_arxiv_paper_by_id(arxiv_id: str) -> Paper:
+    params = {"id_list": arxiv_id}
+    last_error: Exception | None = None
+    for attempt in range(ARXIV_MAX_ATTEMPTS):
+        try:
+            response = _arxiv_get(params=params)
+            if response.status_code == 429:
+                retry_after = response.headers.get("Retry-After", "").strip()
+                if attempt == ARXIV_MAX_ATTEMPTS - 1:
+                    break
+                wait_seconds = _compute_arxiv_wait_seconds(
+                    attempt,
+                    retry_after=retry_after,
+                    rate_limited=True,
+                )
+                print(f"arXiv rate limit hit while resolving id {arxiv_id}, retrying in {wait_seconds:.1f}s...")
+                time.sleep(wait_seconds)
+                continue
+
+            response.raise_for_status()
+            root = ET.fromstring(response.text)
+            for entry in root.findall("atom:entry", ATOM_NS):
+                paper = parse_entry(entry)
+                if paper is not None:
+                    return paper
+            raise RuntimeError(f"No arXiv paper found for identifier: {arxiv_id}")
+        except (requests.RequestException, ET.ParseError, RuntimeError) as exc:
+            last_error = exc
+            if attempt == ARXIV_MAX_ATTEMPTS - 1:
+                break
+            wait_seconds = _compute_arxiv_wait_seconds(
+                attempt,
+                retry_after="",
+                rate_limited=False,
+            )
+            print(f"arXiv id lookup failed for {arxiv_id}, retrying in {wait_seconds:.1f}s... ({exc})")
+            time.sleep(wait_seconds)
+
+    raise RuntimeError(f"Failed to fetch arXiv paper by id: {arxiv_id}") from last_error
+
+
+def truncate_text_for_abstract(text: str, limit: int = 5000) -> str:
+    cleaned = compact(text)
+    if len(cleaned) <= limit:
+        return cleaned
+    truncated = cleaned[:limit]
+    last_period = max(truncated.rfind(". "), truncated.rfind("? "), truncated.rfind("! "))
+    if last_period > int(limit * 0.6):
+        truncated = truncated[: last_period + 1]
+    return truncated.rstrip(" ,;:")
+
+
+def build_single_paper_from_text(
+    *,
+    title: str,
+    text: str,
+    source_label: str,
+    authors: list[str] | None = None,
+    published_at: datetime | None = None,
+    abs_url: str = "",
+    pdf_url: str = "",
+) -> Paper:
+    normalized_title = compact(title) or source_label
+    normalized_text = truncate_text_for_abstract(text)
+    if not normalized_text:
+        raise RuntimeError(f"No text could be extracted from {source_label}")
+    return Paper(
+        paper_id=re.sub(r"[^a-z0-9]+", "-", normalized_title.lower()).strip("-") or "single-paper",
+        arxiv_id="N/A",
+        title=normalized_title,
+        abstract=normalized_text,
+        authors=authors or ["Unknown"],
+        published_at=published_at or datetime.now(timezone.utc),
+        abs_url=abs_url,
+        pdf_url=pdf_url,
+        topics={PAPER_SOURCE_TOPIC},
+    )
+
+
+def load_single_paper_from_file(path: Path, title_override: str | None = None) -> Paper:
+    resolved = path.expanduser().resolve()
+    if not resolved.exists() or not resolved.is_file():
+        raise RuntimeError(f"Paper file not found: {path}")
+    text = extract_text_from_local_file(resolved)
+    title = compact(title_override or "") or infer_title_from_text(text, resolved.stem.replace("_", " "))
+    return build_single_paper_from_text(
+        title=title,
+        text=text,
+        source_label=str(resolved),
+        abs_url=resolved.as_uri(),
+        pdf_url=resolved.as_uri() if resolved.suffix.lower() == ".pdf" else "",
+    )
+
+
+def load_single_paper_from_url(url: str, title_override: str | None = None) -> Paper:
+    normalized_url = compact(url)
+    if not normalized_url:
+        raise RuntimeError("The paper URL cannot be empty.")
+
+    arxiv_id = extract_arxiv_id_from_url(normalized_url)
+    if arxiv_id:
+        paper = fetch_arxiv_paper_by_id(arxiv_id)
+        if title_override:
+            paper.title = compact(title_override)
+        paper.topics.add(PAPER_SOURCE_TOPIC)
+        return paper
+
+    response = requests.get(normalized_url, headers={"User-Agent": USER_AGENT}, timeout=60)
+    response.raise_for_status()
+    content_type = response.headers.get("Content-Type", "").lower()
+    suffix = Path(urlparse(normalized_url).path).suffix.lower()
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix or ".tmp") as tmp:
+        tmp.write(response.content)
+        tmp_path = Path(tmp.name)
+
+    try:
+        if "pdf" in content_type or tmp_path.suffix.lower() == ".pdf":
+            text = extract_text_from_pdf(tmp_path)
+            fallback_title = tmp_path.stem
+            pdf_url = normalized_url
+        else:
+            try:
+                decoded = response.content.decode(response.encoding or "utf-8", errors="ignore")
+            except Exception:
+                decoded = response.text
+            text = re.sub(r"<[^>]+>", "\n", decoded)
+            fallback_title = urlparse(normalized_url).path.rsplit("/", 1)[-1] or normalized_url
+            pdf_url = ""
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    title = compact(title_override or "") or infer_title_from_text(text, fallback_title)
+    return build_single_paper_from_text(
+        title=title,
+        text=text,
+        source_label=normalized_url,
+        abs_url=normalized_url,
+        pdf_url=pdf_url,
+    )
+
+
 def collect_new_papers(config: dict[str, Any], seen_state: dict[str, Any], cutoff: datetime) -> list[Paper]:
     seen_ids = set(seen_state.get("processed_ids", []))
     papers_by_id: dict[str, Paper] = {}
@@ -999,7 +1276,7 @@ def collect_new_papers(config: dict[str, Any], seen_state: dict[str, Any], cutof
             if paper.paper_id not in papers_by_id:
                 papers_by_id[paper.paper_id] = paper
             papers_by_id[paper.paper_id].topics.add(topic_name)
-        time.sleep(3)
+        time.sleep(ARXIV_MIN_TOPIC_INTERVAL_SECONDS + random.uniform(0.0, ARXIV_REQUEST_JITTER_SECONDS))
 
     papers = sorted(
         papers_by_id.values(),
@@ -1025,7 +1302,7 @@ def resolve_topics_for_run(config: dict[str, Any]) -> tuple[list[dict[str, str]]
     try:
         planner = OpenAICompatibleSummarizer(
             llm_config=config["llm"],
-            summary_language=config.get("summary_language", "zh-CN"),
+            summary_language=config.get("summary_language", "en"),
             target_chars=int(config.get("summary_target_chars", 200)),
             summary_sections=config.get("summary_sections", DEFAULT_SUMMARY_SECTIONS),
         )
@@ -1049,7 +1326,7 @@ def summarize_papers(
         return
     if skip_llm:
         for paper in papers:
-            paper.summary = fallback_summary(paper)
+            paper.summary = fallback_summary(paper, config.get("summary_sections", DEFAULT_SUMMARY_SECTIONS))
         return
 
     llm_config = config["llm"]
@@ -1073,28 +1350,45 @@ def summarize_papers(
 
     summarizer = OpenAICompatibleSummarizer(
         llm_config=llm_config,
-        summary_language=config.get("summary_language", "zh-CN"),
+        summary_language=config.get("summary_language", "en"),
         target_chars=target_chars,
         summary_sections=summary_sections,
     )
     for index, paper in enumerate(papers, start=1):
         print(f"Summarizing paper {index}/{len(papers)}: {paper.title}")
-        paper.summary = summarizer.summarize(paper)
+        try:
+            paper.summary = summarizer.summarize(paper)
+        except Exception as exc:
+            print(f"LLM summarization failed for paper {index}/{len(papers)}; using fallback summary. ({exc})")
+            paper.summary = fallback_summary(paper, summary_sections)
 
 
-def fallback_summary(paper: Paper) -> str:
+def fallback_summary(paper: Paper, summary_sections: list[str]) -> str:
     abstract_excerpt = paper.abstract[:220].rstrip(" ,.;:")
-    return "\n".join(
-        [
-            f"- 背景：论文围绕 {paper.title} 所涉及的研究场景展开，原始摘要主要描述了任务背景与研究目标。",
-            "- 问题：摘要未充分说明。",
-            "- 动机：作者希望解决现有方法在效率、效果或适用范围上的不足。",
-            "- 挑战：摘要未充分说明。",
-            f"- 核心方法：[未调用 LLM，以下为原文摘要节选] {abstract_excerpt}...",
-            "- 创新点：摘要未充分说明。",
-            "- 优缺点对比：未调用 LLM，建议人工结合原文进一步判断方法优势与局限。",
-        ]
-    )
+    lower_map = {
+        "background": f"The paper is situated in the research setting described by {paper.title}, and the available text mainly outlines the task context and high-level objective.",
+        "problem": MISSING_INFO_TEXT,
+        "motivation": "The authors aim to address limitations in efficiency, quality, or applicability found in prior approaches.",
+        "challenge": MISSING_INFO_TEXT,
+        "core method": f"[LLM skipped; excerpt from the source text] {abstract_excerpt}...",
+        "method": f"[LLM skipped; excerpt from the source text] {abstract_excerpt}...",
+        "approach": f"[LLM skipped; excerpt from the source text] {abstract_excerpt}...",
+        "innovation": MISSING_INFO_TEXT,
+        "contribution": MISSING_INFO_TEXT,
+        "strength": "LLM summarization was skipped, so the available text alone is insufficient for a reliable strengths/weaknesses comparison.",
+        "weakness": "LLM summarization was skipped, so the available text alone is insufficient for a reliable strengths/weaknesses comparison.",
+        "limitation": "LLM summarization was skipped, so the available text alone is insufficient for a reliable strengths/weaknesses comparison.",
+        "comparison": "LLM summarization was skipped, so the available text alone is insufficient for a reliable strengths/weaknesses comparison.",
+    }
+
+    def fallback_line(section: str) -> str:
+        normalized = section.strip().lower()
+        for keyword, text in lower_map.items():
+            if keyword in normalized:
+                return text
+        return MISSING_INFO_TEXT
+
+    return "\n".join(f"- {section}: {fallback_line(section)}" for section in summary_sections)
 
 
 def render_report(
@@ -1108,17 +1402,17 @@ def render_report(
     lines = [
         "# Daily Paper Digest",
         "",
-        f"- 生成时间: {generated_at_local.strftime('%Y-%m-%d %H:%M:%S %Z')}",
-        f"- 检索窗口: 最近 {config.get('history_days', 2)} 天",
-        f"- 截止时间: {cutoff_local.strftime('%Y-%m-%d %H:%M:%S %Z')}",
-        f"- 关注主题数: {len(effective_topics)}",
-        f"- 主题来源: {discovery_source}",
-        f"- 新论文数量: {len(papers)}",
+        f"- Generated at: {generated_at_local.strftime('%Y-%m-%d %H:%M:%S %Z')}",
+        f"- Search window: last {config.get('history_days', 2)} day(s)",
+        f"- Cutoff time: {cutoff_local.strftime('%Y-%m-%d %H:%M:%S %Z')}",
+        f"- Active topics: {len(effective_topics)}",
+        f"- Topic source: {discovery_source}",
+        f"- New papers: {len(papers)}",
         "",
     ]
 
     if effective_topics:
-        lines.append("## 本次检索主题")
+        lines.append("## Topics Used This Run")
         lines.append("")
         for topic in effective_topics:
             lines.append(f"- {topic['name']}: `{topic['query']}`")
@@ -1127,9 +1421,9 @@ def render_report(
     if not papers:
         lines.extend(
             [
-                "今天没有检索到满足条件的新论文。",
+                "No new papers matched the configured filters in this run.",
                 "",
-                "可以稍后手动重跑，或者把 `history_days` 调大一点。",
+                "You can rerun later or increase `history_days` to widen the search window.",
                 "",
             ]
         )
@@ -1139,23 +1433,51 @@ def render_report(
         authors = ", ".join(paper.authors[:6])
         if len(paper.authors) > 6:
             authors += ", ..."
-        topic_line = ", ".join(sorted(paper.topics))
+        topic_line = ", ".join(sorted(paper.topics)) or PAPER_SOURCE_TOPIC
         lines.extend(
             [
                 f"## {index}. {paper.title}",
                 "",
-                f"- 方向: {topic_line}",
-                f"- 发布时间: {paper.published_at.astimezone(generated_at_local.tzinfo).strftime('%Y-%m-%d %H:%M %Z')}",
-                f"- 作者: {authors}",
-                f"- arXiv: [{paper.arxiv_id}]({paper.abs_url})",
-                f"- PDF: [link]({paper.pdf_url or paper.abs_url})",
+                f"- Topic: {topic_line}",
+                f"- Published: {paper.published_at.astimezone(generated_at_local.tzinfo).strftime('%Y-%m-%d %H:%M %Z')}",
+                f"- Authors: {authors}",
+                f"- Identifier: {paper.arxiv_id}",
+                f"- Source: {paper.abs_url or 'N/A'}",
+                f"- PDF: {paper.pdf_url or paper.abs_url or 'N/A'}",
                 "",
-                "### 结构化总结",
+                "### Structured Summary",
                 "",
                 paper.summary,
                 "",
             ]
         )
+    return "\n".join(lines)
+
+
+def render_single_paper_report(
+    paper: Paper,
+    config: dict[str, Any],
+    generated_at_local: datetime,
+    source_description: str,
+) -> str:
+    lines = [
+        "# Single Paper Summary",
+        "",
+        f"- Generated at: {generated_at_local.strftime('%Y-%m-%d %H:%M:%S %Z')}",
+        f"- Source input: {source_description}",
+        f"- Identifier: {paper.arxiv_id}",
+        f"- Published: {paper.published_at.astimezone(generated_at_local.tzinfo).strftime('%Y-%m-%d %H:%M %Z')}",
+        f"- Authors: {', '.join(paper.authors)}",
+        f"- Source URL: {paper.abs_url or 'N/A'}",
+        f"- PDF URL: {paper.pdf_url or 'N/A'}",
+        "",
+        f"## {paper.title}",
+        "",
+        "### Structured Summary",
+        "",
+        paper.summary,
+        "",
+    ]
     return "\n".join(lines)
 
 
@@ -1187,18 +1509,18 @@ def update_index(output_dir: Path) -> None:
         [
             path
             for path in output_dir.rglob("*.md")
-            if path.name not in {"latest.md", "latest_llm.md", "index.md", "README.md"}
+            if path.name not in {"latest.md", "latest_llm.md", "latest_single.md", "index.md", "README.md"}
         ],
         reverse=True,
     )
     lines = [
         "# Research Updates Index",
         "",
-        "按日期查看历史快报：",
+        "Browse generated reports by date:",
         "",
     ]
     if not report_paths:
-        lines.append("暂无日报。")
+        lines.append("No reports yet.")
     else:
         for path in report_paths[:60]:
             rel = path.relative_to(output_dir)
@@ -1252,7 +1574,7 @@ def maybe_generate_llm_search_report(
     theme = compact(str(llm_search_config.get("theme", "")))
     if not theme:
         topic_names = [topic["name"] for topic in config.get("topics", []) if topic.get("name")]
-        theme = "；".join(topic_names) if topic_names else "大语言模型系统优化"
+        theme = "; ".join(topic_names) if topic_names else "Large-model systems optimization"
 
     history_days = int(llm_search_config.get("history_days", config.get("history_days", 7)))
     paper_count = int(llm_search_config.get("paper_count", 10))
@@ -1323,7 +1645,7 @@ def maybe_generate_llm_search_report(
             else:
                 summarizer = OpenAICompatibleSummarizer(
                     llm_config=config["llm"],
-                    summary_language=config.get("summary_language", "zh-CN"),
+                    summary_language=config.get("summary_language", "en"),
                     target_chars=int(config.get("summary_target_chars", 200)),
                     summary_sections=summary_sections,
                 )
@@ -1342,11 +1664,11 @@ def maybe_generate_llm_search_report(
         if len(group_paths) == 1:
             return group_paths[0]
 
-        combined_lines = ["# 大模型系统优化分组研究助理日报", ""]
+        combined_lines = ["# Grouped LLM Research Digest", ""]
         for group_path in group_paths:
             combined_lines.append(f"## {group_path.stem}")
             combined_lines.append("")
-            combined_lines.append(group_path.read_text(encoding='utf-8').strip())
+            combined_lines.append(group_path.read_text(encoding="utf-8").strip())
             combined_lines.append("")
         combined_report = "\n".join(combined_lines).rstrip() + "\n"
         return write_named_report(output_dir, generated_at_local, combined_report, suffix="_llm")
@@ -1379,9 +1701,43 @@ def update_seen_state(
     return state
 
 
+def build_single_paper_config(config: dict[str, Any], title_override: str | None = None) -> dict[str, Any]:
+    single_config = dict(config)
+    single_config.setdefault("summary_language", "en")
+    single_config.setdefault("summary_sections", list(DEFAULT_SUMMARY_SECTIONS))
+    if title_override:
+        single_config["single_paper_title"] = compact(title_override)
+    return single_config
+
+
+def run_single_paper_mode(
+    *,
+    args: argparse.Namespace,
+    config: dict[str, Any],
+    now_local: datetime,
+) -> int:
+    source_count = int(bool(args.paper_file)) + int(bool(args.paper_url))
+    if source_count != 1:
+        raise RuntimeError("Specify exactly one of --paper-file or --paper-url.")
+
+    single_config = build_single_paper_config(config, args.paper_title)
+    if args.paper_file:
+        paper = load_single_paper_from_file(args.paper_file, title_override=args.paper_title)
+        source_description = str(args.paper_file)
+    else:
+        paper = load_single_paper_from_url(args.paper_url, title_override=args.paper_title)
+        source_description = args.paper_url
+
+    summarize_papers([paper], single_config, skip_llm=args.skip_llm)
+    report = render_single_paper_report(paper, single_config, now_local, source_description)
+    report_path = write_named_report(args.output_dir, now_local, report, suffix="_single")
+    print(f"Wrote single-paper report to {report_path}")
+    return 0
+
+
 def parse_args() -> argparse.Namespace:
     project_root = Path(__file__).resolve().parents[1]
-    parser = argparse.ArgumentParser(description="Generate a daily research paper digest.")
+    parser = argparse.ArgumentParser(description="Generate daily research paper digests and single-paper summaries.")
     parser.add_argument(
         "--config",
         type=Path,
@@ -1423,12 +1779,31 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional LLM report group override: group1, group2, or all.",
     )
+    parser.add_argument(
+        "--paper-file",
+        type=Path,
+        default=None,
+        help="Summarize a single local paper file instead of running the daily digest. Supports text files and PDFs.",
+    )
+    parser.add_argument(
+        "--paper-url",
+        type=str,
+        default=None,
+        help="Summarize a single paper from a URL instead of running the daily digest. arXiv URLs are resolved via the API when possible.",
+    )
+    parser.add_argument(
+        "--paper-title",
+        type=str,
+        default=None,
+        help="Optional title override for single-paper mode.",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
     project_root = Path(__file__).resolve().parents[1]
+    load_env_file(project_root / ".env.local")
     config = load_json(args.config, default={})
     if not config:
         raise RuntimeError(f"Config file not found or empty: {args.config}")
@@ -1442,6 +1817,10 @@ def main() -> int:
     local_tz = ZoneInfo(timezone_name)
     now_utc = datetime.now(timezone.utc)
     now_local = now_utc.astimezone(local_tz)
+
+    if args.paper_file or args.paper_url:
+        return run_single_paper_mode(args=args, config=config, now_local=now_local)
+
     github_event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip().lower()
     manual_run = not github_event_name or github_event_name == "workflow_dispatch"
     cutoff_utc = now_utc - timedelta(days=int(config.get("history_days", 2)))

@@ -1,32 +1,32 @@
 {
   "timezone": "Asia/Shanghai",
   "history_days": 7,
-  "max_results_per_topic": 10,
-  "max_papers_per_run": 5,
+  "max_results_per_topic": 5,
+  "max_papers_per_run": 2,
   "discovery_mode": "static_topics",
   "generated_topics_count": 3,
-  "research_brief": "请检索与大模型训练系统、推理系统和隐私保护机器学习系统相关的论文。优先关注 throughput、latency、training efficiency、serving、resource efficiency、communication overlap、privacy-preserving acceleration 等系统关键词。",
-  "summary_language": "zh-CN",
+  "research_brief": "Please search for papers related to inference systems, homomorphic encryption matrix operations, and privacy-preserving machine learning systems. Prioritize systems-oriented terms such as throughput, latency, training efficiency, serving, resource efficiency, communication overlap, and privacy-preserving acceleration.",
+  "summary_language": "en",
   "summary_target_chars": 180,
   "summary_sections": [
-    "背景",
-    "问题",
-    "动机",
-    "挑战",
-    "核心方法",
-    "创新点",
-    "优缺点对比"
+    "Background",
+    "Problem",
+    "Motivation",
+    "Challenges",
+    "Core Method",
+    "Innovation",
+    "Strengths vs. Weaknesses"
   ],
   "llm_search_report": {
     "enabled": false,
     "backend": "model_api",
-    "theme": "大模型与机器学习系统论文观察",
+    "theme": "Large-Model and Machine Learning Systems Watch",
     "paper_count": 3,
     "history_days": 7
   },
   "llm": {
     "provider": "openai",
-    "model": "gpt-4.1-mini",
+    "model": "gpt-5.4",
     "wire_api": "chat_completions",
     "summary_backend": "model_api",
     "allow_wire_api_fallback": true,
@@ -48,4 +48,3 @@
     }
   ]
 }
-

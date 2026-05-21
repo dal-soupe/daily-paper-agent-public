@@ -1,5 +1,37 @@
 {
-  "papers": {},
-  "processed_ids": [],
-  "updated_at": "2026-04-11T03:16:28.377278+00:00"
+  "papers": {
+    "2605.16215": {
+      "arxiv_id": "2605.16215v1",
+      "last_seen_at": "2026-05-18T06:11:39.242308+00:00",
+      "published_at": "2026-05-15T17:29:08+00:00",
+      "title": "Fully Open Meditron: An Auditable Pipeline for Clinical LLMs",
+      "topics": [
+        "LLM Training and Alignment Systems"
+      ]
+    },
+    "2605.21468": {
+      "arxiv_id": "2605.21468v1",
+      "last_seen_at": "2026-05-21T03:03:44.991392+00:00",
+      "published_at": "2026-05-20T17:53:20+00:00",
+      "title": "You Only Need Minimal RLVR Training: Extrapolating LLMs via Rank-1 Trajectories",
+      "topics": [
+        "LLM Training and Alignment Systems"
+      ]
+    },
+    "2605.21486": {
+      "arxiv_id": "2605.21486v1",
+      "last_seen_at": "2026-05-21T03:03:44.991392+00:00",
+      "published_at": "2026-05-20T17:59:40+00:00",
+      "title": "Quantifying Hyperparameter Transfer and the Importance of Embedding Layer Learning Rate",
+      "topics": [
+        "LLM Training and Alignment Systems"
+      ]
+    }
+  },
+  "processed_ids": [
+    "2605.16215",
+    "2605.21468",
+    "2605.21486"
+  ],
+  "updated_at": "2026-05-21T03:03:44.991392+00:00"
 }

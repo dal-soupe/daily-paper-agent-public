@@ -2,7 +2,7 @@
 
 `Daily Paper Agent Public` is a lightweight, public-friendly version of the paper digest workflow.
 
-It searches recent arXiv papers for the topics you care about, writes a short Chinese summary for each new paper, and can commit the results back to the repository with GitHub Actions.
+It searches recent arXiv papers for the topics you care about, writes a short English summary for each new paper, and can commit the results back to the repository with GitHub Actions.
 
 ## Why This Public Version Exists
 
@@ -30,7 +30,8 @@ Everything else already has sensible defaults.
 
 - Searches arXiv by configurable topic queries
 - Deduplicates papers that match multiple topics
-- Generates structured Chinese summaries with an OpenAI-compatible API
+- Generates structured English summaries with an OpenAI-compatible API
+- Can summarize a single paper from a local file or URL
 - Saves reports under `research_updates/`
 - Commits new reports back to the repo automatically
 
@@ -102,6 +103,24 @@ If you only want to test the search pipeline without calling an LLM:
 python -m paper_agent.run_digest --skip-llm
 ```
 
+If you want to summarize a single paper from a local file:
+
+```bash
+python -m paper_agent.run_digest --paper-file /path/to/paper.pdf
+```
+
+If you want to summarize a single paper from a URL:
+
+```bash
+python -m paper_agent.run_digest --paper-url https://arxiv.org/abs/2501.01234
+```
+
+Optional for single-paper mode:
+
+```bash
+python -m paper_agent.run_digest --paper-file /path/to/notes.txt --paper-title "Custom Paper Title"
+```
+
 ## The Only Config Most Users Need
 
 In `paper_agent/config.json`, most users only need to care about:
@@ -109,6 +128,7 @@ In `paper_agent/config.json`, most users only need to care about:
 - `topics`
 - `history_days`
 - `max_papers_per_run`
+- `summary_sections`
 
 Recommended defaults are already included.
 
@@ -129,6 +149,7 @@ By default:
 - provider: `openai`
 - base URL: OpenAI default
 - summary backend: regular API call
+- summary language: English
 - extra `_llm` scouting report: disabled
 
 That keeps setup simple and stable for public users.
