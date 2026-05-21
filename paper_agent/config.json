@@ -2,10 +2,10 @@
   "timezone": "Asia/Shanghai",
   "history_days": 7,
   "max_results_per_topic": 5,
-  "max_papers_per_run": 2,
+  "max_papers_per_run": 5,
   "discovery_mode": "static_topics",
   "generated_topics_count": 3,
-  "research_brief": "Please search for papers related to inference systems, homomorphic encryption matrix operations, and privacy-preserving machine learning systems. Prioritize systems-oriented terms such as throughput, latency, training efficiency, serving, resource efficiency, communication overlap, and privacy-preserving acceleration.",
+  "research_brief": "Please search for papers related to inference systems, homomorphic encryption systems optimization, and privacy-preserving machine learning systems. Prioritize systems-oriented terms such as throughput, latency, training efficiency, serving, resource efficiency, communication overlap, and privacy-preserving acceleration.",
   "summary_language": "en",
   "summary_target_chars": 180,
   "summary_sections": [
@@ -35,16 +35,16 @@
   },
   "topics": [
     {
-      "name": "LLM Training and Alignment Systems",
-      "query": "((all:\"large language model\" OR all:llm) AND (all:training OR all:alignment OR all:\"post-training\" OR all:rlhf OR all:dpo) AND (all:system OR all:systems OR all:throughput OR all:latency OR all:efficiency OR all:optimization)) AND (cat:cs.CL OR cat:cs.LG OR cat:cs.DC OR cat:cs.AI)"
+      "name": "LLM Inference and Serving Systems",
+      "query": "((all:\"large language model\" OR all:llm OR all:transformer) AND (all:inference OR all:serving OR all:decoding OR all:\"speculative decoding\" OR all:\"kv cache\" OR all:batching) AND (all:system OR all:systems OR all:throughput OR all:latency OR all:efficiency OR all:optimization)) AND (cat:cs.CL OR cat:cs.LG OR cat:cs.DC OR cat:cs.AI)"
     },
     {
-      "name": "LLM Inference and Serving Optimization",
-      "query": "((all:\"large language model\" OR all:llm) AND (all:inference OR all:serving OR all:decoding OR all:speculative OR all:acceleration) AND (all:system OR all:systems OR all:throughput OR all:latency OR all:efficiency OR all:optimization)) AND (cat:cs.CL OR cat:cs.LG OR cat:cs.DC OR cat:cs.AI)"
+      "name": "Homomorphic Encryption Systems Optimization",
+      "query": "((all:\"homomorphic encryption\" OR all:\"fully homomorphic encryption\" OR all:fhe OR all:ckks OR all:bfv OR all:bgv) AND (all:system OR all:systems OR all:optimization OR all:acceleration OR all:throughput OR all:latency OR all:gpu OR all:parallel OR all:kernel)) AND (cat:cs.CR OR cat:cs.DC OR cat:cs.LG OR cat:cs.AR)"
     },
     {
       "name": "Privacy-Preserving ML Systems",
-      "query": "((all:\"federated learning\" OR all:\"fully homomorphic encryption\" OR all:fhe OR all:privacy-preserving) AND (all:system OR all:systems OR all:throughput OR all:latency OR all:efficiency OR all:optimization OR all:communication)) AND (cat:cs.LG OR cat:cs.CR OR cat:cs.DC OR cat:cs.NI)"
+      "query": "((all:\"privacy-preserving machine learning\" OR all:\"federated learning\" OR all:\"secure aggregation\" OR all:\"differential privacy\" OR all:\"confidential computing\") AND (all:system OR all:systems OR all:throughput OR all:latency OR all:efficiency OR all:optimization OR all:communication OR all:acceleration)) AND (cat:cs.LG OR cat:cs.CR OR cat:cs.DC OR cat:cs.NI)"
     }
   ]
 }
